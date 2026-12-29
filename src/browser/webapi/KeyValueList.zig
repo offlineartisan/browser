@@ -62,19 +62,47 @@ pub fn copy(arena: Allocator, original: KeyValueList) !KeyValueList {
     return list;
 }
 
+const js_object_dedup_hash_threshold = 16;
+
 pub fn fromJsObject(arena: Allocator, js_obj: js.Object, comptime normalizer: ?Normalizer, local_arena: Allocator) !KeyValueList {
     var it = try js_obj.iterator();
 
     var list = KeyValueList.init();
     try list.ensureTotalCapacity(arena, it.count);
 
+    const index_keys = comptime normalizer == null;
+    var seen: std.StringHashMapUnmanaged(usize) = .empty;
+    defer if (index_keys) seen.deinit(local_arena);
+    const use_hash_index = index_keys and it.count > js_object_dedup_hash_threshold;
+    if (use_hash_index) {
+        try seen.ensureTotalCapacity(local_arena, it.count);
+    }
+
     while (try it.next()) |kv| {
         const name = kv.name;
         const normalized = if (comptime normalizer) |n| try n(local_arena, name) else name;
 
-        // Two JS keys can mape to the same string, and in such cases, it's
-        // an update, not an append.
+        // Two JS keys can map to the same UTF-8 string (e.g. distinct lone
+        // surrogates both becoming U+FFFD), and in such cases it's an update,
+        // not an append.
         if (comptime normalizer == null) {
+            if (use_hash_index) {
+                const gop = seen.getOrPutAssumeCapacity(name);
+                if (gop.found_existing) {
+                    list._entries.items[gop.value_ptr.*].value = try kv.value.toSSOWithAlloc(arena);
+                    continue;
+                }
+                const entry_idx = list._entries.items.len;
+                list._entries.appendAssumeCapacity(.{
+                    .name = try String.init(arena, normalized, .{}),
+                    .value = try kv.value.toSSOWithAlloc(arena),
+                });
+                // `list._entries` is pre-sized to `it.count`, so this slot's
+                // address (including inline SSO bytes) stays stable until return.
+                gop.key_ptr.* = list._entries.items[entry_idx].name.str();
+                gop.value_ptr.* = entry_idx;
+                continue;
+            }
             if (list.getEntryPtr(name)) |entry| {
                 entry.value = try kv.value.toSSOWithAlloc(arena);
                 continue;
@@ -258,15 +286,15 @@ pub fn urlEncodeFormValue(value: []const u8, allocator_: ?Allocator, charset: []
 fn urlEncodeValue(value: []const u8, comptime mode: URLEncodeMode, allocator_: ?Allocator, charset: []const u8, writer: *std.Io.Writer) !void {
     // For UTF-8, do standard percent encoding
     if (std.mem.eql(u8, charset, "UTF-8")) {
-        return urlEncodeValueUtf8(value, mode, writer);
+        return urlEncodeBytes(value, mode, writer);
     }
 
-    const allocator = allocator_ orelse return urlEncodeValueUtf8(value, mode, writer);
+    const allocator = allocator_ orelse return urlEncodeBytes(value, mode, writer);
 
     const enc_info = h5e.encoding_for_label(charset.ptr, charset.len);
     if (!enc_info.isValid()) {
         // Unknown encoding, fall back to UTF-8
-        return urlEncodeValueUtf8(value, mode, writer);
+        return urlEncodeBytes(value, mode, writer);
     }
 
     // Calculate max buffer size for encoded output
@@ -274,7 +302,7 @@ fn urlEncodeValue(value: []const u8, comptime mode: URLEncodeMode, allocator_: ?
     // so we need extra space. Each UTF-8 char (1-4 bytes) can become &#NNNNNNN; (10 bytes)
     const base_len = h5e.encoding_max_encode_buffer_length(enc_info.handle.?, value.len);
     if (base_len == 0) {
-        return urlEncodeValueUtf8(value, mode, writer);
+        return urlEncodeBytes(value, mode, writer);
     }
     // For NCR encoding, each character could expand significantly
     // Use 4x the base buffer to be safe (NCRs are ~10 bytes for a 3-byte UTF-8 char)
@@ -294,90 +322,135 @@ fn urlEncodeValue(value: []const u8, comptime mode: URLEncodeMode, allocator_: ?
 
     if (!result.isSuccess()) {
         // Encoding failed, fall back to UTF-8
-        return urlEncodeValueUtf8(value, mode, writer);
+        return urlEncodeBytes(value, mode, writer);
     }
 
-    // Percent-encode the result, preserving NCRs (& and ; must be encoded)
+    // Percent-encode the result; '&' and ';' are outside url_encode_unreserved,
+    // so NCRs like &#12345; are preserved.
     const encoded_bytes = encode_buf[0..result.bytes_written];
-    return urlEncodeValueLegacy(encoded_bytes, mode, writer);
+    return urlEncodeBytes(encoded_bytes, mode, writer);
 }
 
-/// Percent-encode a UTF-8 value - bytes >= 0x80 are percent-encoded directly.
-fn urlEncodeValueUtf8(value: []const u8, comptime mode: URLEncodeMode, writer: *std.Io.Writer) !void {
-    if (!urlEncodeShouldEscape(value)) {
+const hex_upper = "0123456789ABCDEF";
+
+const url_encode_unreserved: [256]bool = blk: {
+    var table: [256]bool = @splat(false);
+    for ('A'..'Z' + 1) |c| table[c] = true;
+    for ('a'..'z' + 1) |c| table[c] = true;
+    for ('0'..'9' + 1) |c| table[c] = true;
+    table['-'] = true;
+    table['.'] = true;
+    table['_'] = true;
+    table['*'] = true;
+    break :blk table;
+};
+
+inline fn simdEscapedMask(chunk: @Vector(16, u8)) u16 {
+    const V = @Vector(16, u8);
+    const digits = (chunk -% @as(V, @splat('0'))) <= @as(V, @splat(9));
+    const alphas = ((chunk | @as(V, @splat(0x20))) -% @as(V, @splat('a'))) <= @as(V, @splat(25));
+    const dash = chunk == @as(V, @splat('-'));
+    const dot = chunk == @as(V, @splat('.'));
+    const under = chunk == @as(V, @splat('_'));
+    const star = chunk == @as(V, @splat('*'));
+    const trues: @Vector(16, bool) = @splat(true);
+    const alnum = @select(bool, digits, trues, alphas);
+    const punct = @select(bool, dash, trues, @select(bool, dot, trues, @select(bool, under, trues, star)));
+    const unres = @select(bool, alnum, trues, punct);
+    return ~@as(u16, @bitCast(unres));
+}
+
+comptime {
+    @setEvalBranchQuota(4000);
+    for (0..256) |b| {
+        const expected: u16 = if (url_encode_unreserved[b]) 0 else 0xFFFF;
+        std.debug.assert(simdEscapedMask(@splat(@as(u8, @intCast(b)))) == expected);
+    }
+}
+
+/// Percent-encode raw bytes (UTF-8 or legacy-encoded).
+/// In `.form` mode, implements the HTML form-data set encoding algorithm's
+/// line-ending normalization: every stray CR or LF becomes "%0D%0A", and an
+/// existing CRLF pair emits one "%0D%0A".
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#url-encoded-form-data
+fn urlEncodeBytes(value: []const u8, comptime mode: URLEncodeMode, writer: *std.Io.Writer) !void {
+    var i: usize = 0;
+    while (i + 16 <= value.len) {
+        const chunk: @Vector(16, u8) = value[i..][0..16].*;
+        const escaped_mask = simdEscapedMask(chunk);
+        if (escaped_mask == 0) {
+            i += 16;
+            continue;
+        }
+        i += @ctz(escaped_mask);
+        break;
+    }
+    while (i < value.len and url_encode_unreserved[value[i]]) : (i += 1) {}
+    if (i == value.len) {
         return writer.writeAll(value);
     }
+    if (i > 0) {
+        try writer.writeAll(value[0..i]);
+    }
 
-    var i: usize = 0;
-    while (i < value.len) : (i += 1) {
-        const b = value[i];
-        if (comptime mode == .form) {
-            if (try writeFormLineEnd(value, &i, b, writer)) continue;
+    const max_write = if (comptime mode == .form) 6 else 3;
+    while (i < value.len) {
+        const dest = writer.unusedCapacitySlice();
+        if (dest.len >= max_write) {
+            var out_len: usize = 0;
+            const limit = dest.len - max_write;
+            while (i < value.len and out_len <= limit) : (i += 1) {
+                const b = value[i];
+                if (url_encode_unreserved[b]) {
+                    dest[out_len] = b;
+                    out_len += 1;
+                } else if (b == ' ') {
+                    dest[out_len] = '+';
+                    out_len += 1;
+                } else if (comptime mode == .form) {
+                    if (b == '\r') {
+                        dest[out_len..][0..6].* = "%0D%0A".*;
+                        out_len += 6;
+                        if (i + 1 < value.len and value[i + 1] == '\n') i += 1;
+                    } else if (b == '\n') {
+                        dest[out_len..][0..6].* = "%0D%0A".*;
+                        out_len += 6;
+                    } else {
+                        dest[out_len] = '%';
+                        dest[out_len + 1] = hex_upper[b >> 4];
+                        dest[out_len + 2] = hex_upper[b & 0x0f];
+                        out_len += 3;
+                    }
+                } else {
+                    dest[out_len] = '%';
+                    dest[out_len + 1] = hex_upper[b >> 4];
+                    dest[out_len + 2] = hex_upper[b & 0x0f];
+                    out_len += 3;
+                }
+            }
+            writer.advance(out_len);
+            continue;
         }
-        if (urlEncodeUnreserved(b)) {
+
+        const b = value[i];
+        i += 1;
+        if (url_encode_unreserved[b]) {
             try writer.writeByte(b);
         } else if (b == ' ') {
             try writer.writeByte('+');
+        } else if (comptime mode == .form) {
+            if (b == '\r') {
+                try writer.writeAll("%0D%0A");
+                if (i < value.len and value[i] == '\n') i += 1;
+            } else if (b == '\n') {
+                try writer.writeAll("%0D%0A");
+            } else {
+                try writer.writeAll(&.{ '%', hex_upper[b >> 4], hex_upper[b & 0x0f] });
+            }
         } else {
-            try writer.print("%{X:0>2}", .{b});
+            try writer.writeAll(&.{ '%', hex_upper[b >> 4], hex_upper[b & 0x0f] });
         }
     }
-}
-
-/// Percent-encode a legacy-encoded value - must also encode & and ; to preserve NCRs.
-fn urlEncodeValueLegacy(value: []const u8, comptime mode: URLEncodeMode, writer: *std.Io.Writer) !void {
-    var i: usize = 0;
-    while (i < value.len) : (i += 1) {
-        const b = value[i];
-        if (comptime mode == .form) {
-            if (try writeFormLineEnd(value, &i, b, writer)) continue;
-        }
-        if (urlEncodeUnreserved(b)) {
-            try writer.writeByte(b);
-        } else if (b == ' ') {
-            try writer.writeByte('+');
-        } else if (b == '&' or b == ';') {
-            // Must encode & and ; to preserve NCRs like &#12345;
-            try writer.print("%{X:0>2}", .{b});
-        } else {
-            try writer.print("%{X:0>2}", .{b});
-        }
-    }
-}
-
-// HTML form-data set encoding algorithm: every U+000D (CR) not followed by
-// U+000A (LF), and every U+000A (LF) not preceded by U+000D (CR), is replaced
-// with the two-byte sequence CR+LF before percent-encoding. Returns true (and
-// emits "%0D%0A") when `b` is CR or LF; on CR, advances the caller's index
-// past a following LF so existing CRLF pairs aren't doubled.
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#url-encoded-form-data
-fn writeFormLineEnd(value: []const u8, i: *usize, b: u8, writer: *std.Io.Writer) !bool {
-    if (b == '\r') {
-        try writer.writeAll("%0D%0A");
-        if (i.* + 1 < value.len and value[i.* + 1] == '\n') i.* += 1;
-        return true;
-    }
-    if (b == '\n') {
-        try writer.writeAll("%0D%0A");
-        return true;
-    }
-    return false;
-}
-
-fn urlEncodeShouldEscape(value: []const u8) bool {
-    for (value) |b| {
-        if (!urlEncodeUnreserved(b)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-fn urlEncodeUnreserved(b: u8) bool {
-    return switch (b) {
-        'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '*' => true,
-        else => false,
-    };
 }
 
 pub const Iterator = struct {
@@ -585,4 +658,141 @@ test "KeyValueList: urlEncode .query does NOT normalize line endings" {
     try list.urlEncode(.query, null, "UTF-8", &buf.writer);
 
     try testing.expectString("msg=a%0Ab%0Dc", buf.written());
+}
+
+test "KeyValueList: urlEncode all 256 byte values in .query and .form modes" {
+    const allocator = testing.arena_allocator;
+    var all_bytes: [256]u8 = undefined;
+    for (0..256) |idx| {
+        all_bytes[idx] = @intCast(idx);
+    }
+
+    var exp_query = std.Io.Writer.Allocating.init(allocator);
+    var exp_form = std.Io.Writer.Allocating.init(allocator);
+    var i: usize = 0;
+    while (i < all_bytes.len) : (i += 1) {
+        const b = all_bytes[i];
+        const unres = switch (b) {
+            'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '*' => true,
+            else => false,
+        };
+        if (unres) {
+            try exp_query.writer.writeByte(b);
+            try exp_form.writer.writeByte(b);
+        } else if (b == ' ') {
+            try exp_query.writer.writeByte('+');
+            try exp_form.writer.writeByte('+');
+        } else {
+            try exp_query.writer.print("%{X:0>2}", .{b});
+            if (b == '\n' or b == '\r') {
+                try exp_form.writer.writeAll("%0D%0A");
+            } else {
+                try exp_form.writer.print("%{X:0>2}", .{b});
+            }
+        }
+    }
+
+    var got_query = std.Io.Writer.Allocating.init(allocator);
+    try urlEncodeBytes(&all_bytes, .query, &got_query.writer);
+    try testing.expectString(exp_query.written(), got_query.written());
+
+    var got_form = std.Io.Writer.Allocating.init(allocator);
+    try urlEncodeBytes(&all_bytes, .form, &got_form.writer);
+    try testing.expectString(exp_form.written(), got_form.written());
+}
+
+test "KeyValueList: urlEncode SIMD boundaries and CRLF lane straddles" {
+    const allocator = testing.arena_allocator;
+    const unres_64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    // Pure unreserved prefixes around 16-byte vector boundaries
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 64 }) |n| {
+        var got = std.Io.Writer.Allocating.init(allocator);
+        try urlEncodeBytes(unres_64[0..n], .query, &got.writer);
+        try testing.expectString(unres_64[0..n], got.written());
+    }
+
+    // First escaped byte at lanes 0, 15, 16, 31
+    for ([_]usize{ 0, 15, 16, 31 }) |pos| {
+        var input: [36]u8 = undefined;
+        @memcpy(&input, unres_64[0..36]);
+        input[pos] = '~';
+
+        var expected = std.Io.Writer.Allocating.init(allocator);
+        try expected.writer.writeAll(input[0..pos]);
+        try expected.writer.writeAll("%7E");
+        try expected.writer.writeAll(input[pos + 1 ..]);
+
+        var got = std.Io.Writer.Allocating.init(allocator);
+        try urlEncodeBytes(&input, .query, &got.writer);
+        try testing.expectString(expected.written(), got.written());
+    }
+
+    // CRLF pair straddling 16-byte boundary (CR at byte 15, LF at byte 16), plus trailing CR
+    const crlf_straddle = "0123456789abcde\r\nfghijklmnopqrs\r\nt\r\r\n\n\r";
+    var got_form = std.Io.Writer.Allocating.init(allocator);
+    try urlEncodeBytes(crlf_straddle, .form, &got_form.writer);
+    try testing.expectString("0123456789abcde%0D%0Afghijklmnopqrs%0D%0At%0D%0A%0D%0A%0D%0A%0D%0A", got_form.written());
+
+    var got_query = std.Io.Writer.Allocating.init(allocator);
+    try urlEncodeBytes(crlf_straddle, .query, &got_query.writer);
+    try testing.expectString("0123456789abcde%0D%0Afghijklmnopqrs%0D%0At%0D%0D%0A%0A%0D", got_query.written());
+}
+
+test "KeyValueList: urlEncode exact fixed and unbuffered writers" {
+    const allocator = testing.arena_allocator;
+    const sample = "prefix0123456789 a~b&c;d\r\ne\nf\rg\r";
+    const exp_query = "prefix0123456789+a%7Eb%26c%3Bd%0D%0Ae%0Af%0Dg%0D";
+    const exp_form = "prefix0123456789+a%7Eb%26c%3Bd%0D%0Ae%0D%0Af%0D%0Ag%0D%0A";
+
+    // Exact-size fixed buffer exercises the < max_write tail fallback
+    var fixed_q_buf: [exp_query.len]u8 = undefined;
+    var fixed_q = std.Io.Writer.fixed(&fixed_q_buf);
+    try urlEncodeBytes(sample, .query, &fixed_q);
+    try testing.expectString(exp_query, fixed_q.buffered());
+
+    var fixed_f_buf: [exp_form.len]u8 = undefined;
+    var fixed_f = std.Io.Writer.fixed(&fixed_f_buf);
+    try urlEncodeBytes(sample, .form, &fixed_f);
+    try testing.expectString(exp_form, fixed_f.buffered());
+
+    // 0-byte unbuffered writer forces the fallback path on every byte
+    const UnbufferedWriter = struct {
+        alloc: Allocator,
+        list: std.ArrayList(u8) = .empty,
+        interface: std.Io.Writer,
+
+        fn init(a: Allocator) @This() {
+            return .{
+                .alloc = a,
+                .interface = .{
+                    .vtable = &.{ .drain = drain },
+                    .buffer = &.{},
+                },
+            };
+        }
+
+        fn drain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", io_w));
+            var total: usize = 0;
+            for (data[0 .. data.len - 1]) |slice| {
+                self.list.appendSlice(self.alloc, slice) catch return error.WriteFailed;
+                total += slice.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| {
+                self.list.appendSlice(self.alloc, last) catch return error.WriteFailed;
+                total += last.len;
+            }
+            return total;
+        }
+    };
+
+    var unbuf_q = UnbufferedWriter.init(allocator);
+    try urlEncodeBytes(sample, .query, &unbuf_q.interface);
+    try testing.expectString(exp_query, unbuf_q.list.items);
+
+    var unbuf_f = UnbufferedWriter.init(allocator);
+    try urlEncodeBytes(sample, .form, &unbuf_f.interface);
+    try testing.expectString(exp_form, unbuf_f.list.items);
 }

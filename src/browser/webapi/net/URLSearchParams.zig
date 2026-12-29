@@ -72,7 +72,7 @@ pub fn init(opts_: ?InitOpts, exec: *const Execution) !*URLSearchParams {
                     if (try js_val.iterator()) |it| {
                         break :blk try paramsFromIterator(arena.allocator(), it);
                     }
-                    // normalizer is null, so local_arena won't be used
+                    // local_arena holds the temporary dedup index for larger objects
                     break :blk try KeyValueList.fromJsObject(arena.allocator(), js_val.toObject(), null, exec.local_arena);
                 }
                 if (js_val.isString()) |js_str| {
