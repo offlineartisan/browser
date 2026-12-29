@@ -725,6 +725,49 @@
 }
 </script>
 
+<script id=recordInitThresholdDuplicates>
+{
+  // Exercise KeyValueList.fromJsObject across its 16-key hash-index threshold
+  // (15, 16, 17, and 100 keys) with both short (<= 12 byte SSO) and long
+  // (> 12 byte heap) keys, including colliding lone surrogates updating in place.
+  for (const count of [15, 16, 17, 100]) {
+    const obj = {};
+    const expectedKeys = [];
+    const expectedVals = {};
+
+    // First entry: short colliding surrogate key (<= 12 bytes in UTF-8)
+    obj["\uD800s"] = "old_short";
+    expectedKeys.push("\uFFFDs");
+
+    // Second entry: long colliding surrogate key (> 12 bytes in UTF-8)
+    const longSuffix = "_long_key_exceeding_sso";
+    obj["\uD800" + longSuffix] = "old_long";
+    expectedKeys.push("\uFFFD" + longSuffix);
+
+    // Fill remaining entries to reach exact count (accounting for 2 later updates)
+    for (let i = 0; i < count - 4; i++) {
+      const k = (i % 2 === 0 ? "k" : "long_param_key_") + i;
+      obj[k] = "v" + i;
+      expectedKeys.push(k);
+      expectedVals[k] = "v" + i;
+    }
+
+    // Colliding updates via distinct lone surrogates: must update in place
+    obj["\uD801s"] = "new_short";
+    expectedVals["\uFFFDs"] = "new_short";
+    obj["\uD801" + longSuffix] = "new_long";
+    expectedVals["\uFFFD" + longSuffix] = "new_long";
+
+    const usp = new URLSearchParams(obj);
+    testing.expectEqual(expectedKeys.length, usp.size);
+    testing.expectEqual(expectedKeys.join(","), Array.from(usp.keys()).join(","));
+    for (const k of expectedKeys) {
+      testing.expectEqual(expectedVals[k], usp.get(k));
+    }
+  }
+}
+</script>
+
 <script id=longEscapedValue>
 {
   // longer than the 1024-byte buffer values used to be decoded into
